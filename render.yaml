@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: hyperlocal-aqi-prediction
+    runtime: docker
+    plan: free
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: 10000
+      - key: HOST
+        value: 0.0.0.0

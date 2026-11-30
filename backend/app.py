@@ -1,29 +1,47 @@
 """
-AeroAI - Indian CPCB Machine Learning Air Quality Prediction Engine
-FastAPI Backend Application
-Serves CPCB NAQI model inference, New Delhi CAAQM station telemetry,
-Indian cities registry, counterfactual simulation, and academic Phase 2 evaluation metadata.
+FastAPI Backend for Hyperlocal Air Quality Monitoring and 1-24 Hour Prediction.
+
+Exposes endpoints for:
+- IoT node registry and recent hourly telemetry histories
+- Live JSON telemetry ingestion with Stage 1 validation and LOF spike screening
+- Multi-model 1-24 hour AQI forecasting (Random Forest, XGBoost, PyTorch LSTM)
+- Preprocessing pipeline diagnostics and comparative model evaluation metadata
 """
 
-import os
 import json
-from typing import Dict, Any, List, Optional
-import numpy as np
-import pandas as pd
+import os
+import time
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
+
 import joblib
+import numpy as np
+import torch
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from backend.aqi_calculator import calculate_sub_index, get_aqi_category_info, analyze_pollutants
-from data.indian_cities_data import INDIAN_CITIES_REGISTRY
+from backend.aqi_calculator import compute_cpcb_aqi, get_aqi_category_info
+from data.iot_nodes import HARDWARE_BOM, HARDWARE_TOTAL_INR, IOT_NODES, SENSOR_OPERATING_RANGES
+from models.lstm_arch import LSTMForecaster
+from models.wrappers import MultiHorizonWrapper, SimpleScaler  # noqa: F401 (needed for joblib unpickling)
+from pipeline.preprocessing import (
+    POLLUTANT_COLS,
+    build_tabular_feature_vector,
+    compute_lof_scores,
+    validate_record,
+)
 
-# Initialize FastAPI App
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MODELS_DIR = os.path.join(BASE_DIR, "models")
+DATA_DIR = os.path.join(BASE_DIR, "data")
+FRONTEND_DIR = os.path.join(BASE_DIR, "frontend")
+
 app = FastAPI(
-    title="AeroAI - CPCB Air Quality ML Engine",
-    description="CPCB NAQI Atmospheric Machine Learning Engine calibrated for New Delhi and Indian Megacities",
-    version="2.0.0"
+    title="Hyperlocal Air Quality Prediction System",
+    description="IoT Sensor Array Telemetry Pipeline and 1-24h AQI Forecasting API (RF, XGBoost, LSTM)",
+    version="1.0.0",
 )
 
 app.add_middleware(
@@ -34,345 +52,376 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MODELS_DIR = os.path.join(BASE_DIR, "models")
-FRONTEND_DIR = os.path.join(BASE_DIR, "frontend")
-
-LOADED_MODELS = {}
-LOADED_SCALER = None
-MODEL_METADATA = {}
-
-def get_models():
-    global LOADED_MODELS, LOADED_SCALER, MODEL_METADATA
-    # Reload models on demand if empty
-    if not LOADED_MODELS:
-        model_names = ["random_forest", "gradient_boosting", "decision_tree", "linear_regression"]
-        for name in model_names:
-            path = os.path.join(MODELS_DIR, f"{name}.joblib")
-            if os.path.exists(path):
-                LOADED_MODELS[name] = joblib.load(path)
-        
-        scaler_path = os.path.join(MODELS_DIR, "scaler.joblib")
-        if os.path.exists(scaler_path):
-            LOADED_SCALER = joblib.load(scaler_path)
-            
-        metadata_path = os.path.join(MODELS_DIR, "model_metadata.json")
-        if os.path.exists(metadata_path):
-            with open(metadata_path, "r") as f:
-                MODEL_METADATA = json.load(f)
-                
-    return LOADED_MODELS, LOADED_SCALER, MODEL_METADATA
-
-def reload_models():
-    global LOADED_MODELS
-    LOADED_MODELS = {}
-    return get_models()
+STATE: Dict[str, Any] = {
+    "rf": None,
+    "xgb": None,
+    "lstm": None,
+    "lstm_scaler": None,
+    "metadata": None,
+    "pipeline_report": None,
+    "node_buffers": {},
+    "telemetry_log": [],
+}
 
 
-class FeaturesInput(BaseModel):
-    pm25: float = Field(..., ge=0.0, le=600.0, description="PM2.5 fine particulates (ug/m3)")
-    pm10: float = Field(..., ge=0.0, le=1000.0, description="PM10 coarse particulates (ug/m3)")
-    no2: float = Field(..., ge=0.0, le=500.0, description="Nitrogen dioxide (ug/m3)")
-    so2: float = Field(..., ge=0.0, le=500.0, description="Sulfur dioxide (ug/m3)")
-    co: float = Field(..., ge=0.0, le=50.0, description="Carbon monoxide (mg/m3)")
-    o3: float = Field(..., ge=0.0, le=500.0, description="Ground-level ozone (ug/m3)")
-    temperature: float = Field(..., ge=-15.0, le=55.0, description="Ambient temperature (°C)")
-    humidity: float = Field(..., ge=0.0, le=100.0, description="Relative humidity (%)")
-    wind_speed: float = Field(..., ge=0.0, le=100.0, description="Wind speed (km/h)")
+def load_artifacts():
+    if STATE["rf"] is None:
+        rf_path = os.path.join(MODELS_DIR, "random_forest.joblib")
+        xgb_path = os.path.join(MODELS_DIR, "xgboost_model.joblib")
+        lstm_path = os.path.join(MODELS_DIR, "lstm_model.pt")
+        lstm_scaler_path = os.path.join(MODELS_DIR, "lstm_scaler.joblib")
+        meta_path = os.path.join(MODELS_DIR, "model_metadata.json")
+        rep_path = os.path.join(DATA_DIR, "pipeline_report.json")
 
-class PredictionRequest(BaseModel):
-    model_name: Optional[str] = "random_forest"
-    features: FeaturesInput
+        if os.path.exists(rf_path):
+            STATE["rf"] = joblib.load(rf_path)
+        if os.path.exists(xgb_path):
+            STATE["xgb"] = joblib.load(xgb_path)
+        if os.path.exists(lstm_scaler_path):
+            STATE["lstm_scaler"] = joblib.load(lstm_scaler_path)
+        if os.path.exists(lstm_path):
+            model = LSTMForecaster(input_size=8, hidden_size=64, num_layers=2, output_horizons=24, dropout=0.2)
+            model.load_state_dict(torch.load(lstm_path, map_location="cpu", weights_only=True))
+            model.eval()
+            STATE["lstm"] = model
+        if os.path.exists(meta_path):
+            with open(meta_path, "r", encoding="utf-8") as f:
+                STATE["metadata"] = json.load(f)
+        if os.path.exists(rep_path):
+            with open(rep_path, "r", encoding="utf-8") as f:
+                rep = json.load(f)
+                STATE["pipeline_report"] = rep
+                if not STATE["node_buffers"]:
+                    histories = rep.get("latest_node_histories", {})
+                    for nid, rows in histories.items():
+                        STATE["node_buffers"][nid] = list(rows)
+                    _seed_initial_telemetry_log()
 
-class SimulationRequest(BaseModel):
-    base_features: FeaturesInput
-    traffic_reduction_pct: float = Field(0.0, ge=-100.0, le=100.0)
-    industrial_reduction_pct: float = Field(0.0, ge=-100.0, le=100.0)
-    wind_speed_change_pct: float = Field(0.0, ge=-100.0, le=200.0)
+
+def _seed_initial_telemetry_log():
+    if STATE["telemetry_log"]:
+        return
+    entries = []
+    for nid, rows in STATE["node_buffers"].items():
+        if rows:
+            last = rows[-1]
+            entries.append({
+                "timestamp": last["timestamp"],
+                "node_id": nid,
+                "pm25": last["pm25"],
+                "pm10": last["pm10"],
+                "co": last["co"],
+                "nox": last["nox"],
+                "nh3": last["nh3"],
+                "temperature": last["temperature"],
+                "humidity": last["humidity"],
+                "pressure": last["pressure"],
+                "aqi": last["aqi"],
+                "status": "VALID",
+                "note": "Routine hourly sensor frame",
+            })
+    STATE["telemetry_log"] = sorted(entries, key=lambda x: x["timestamp"], reverse=True)
+
+
+class TelemetryPacket(BaseModel):
+    node_id: str
+    pm25: Optional[float] = None
+    pm10: Optional[float] = None
+    co: Optional[float] = None
+    nox: Optional[float] = None
+    nh3: Optional[float] = None
+    temperature: Optional[float] = None
+    humidity: Optional[float] = None
+    pressure: Optional[float] = None
+    timestamp: Optional[str] = None
+
+
+class SensorOverride(BaseModel):
+    pm25: float = Field(..., ge=0.0, le=500.0)
+    pm10: float = Field(..., ge=0.0, le=600.0)
+    co: float = Field(..., ge=0.0, le=50.0)
+    nox: float = Field(..., ge=0.0, le=600.0)
+    nh3: float = Field(..., ge=0.0, le=1200.0)
+    temperature: float = Field(..., ge=-10.0, le=55.0)
+    humidity: float = Field(..., ge=5.0, le=100.0)
+    pressure: float = Field(..., ge=900.0, le=1100.0)
+
+
+class ForecastRequest(BaseModel):
+    node_id: str = "NODE_KP3_01"
+    model_name: str = "xgboost"
+    override_current: Optional[SensorOverride] = None
+
+
+def _run_all_models(history_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    load_artifacts()
+    if STATE["rf"] is None or STATE["xgb"] is None or STATE["lstm"] is None:
+        raise HTTPException(status_code=503, detail="Trained models are not loaded.")
+
+    last_ts = datetime.strptime(history_rows[-1]["timestamp"], "%Y-%m-%d %H:%M:%S")
+    tab_vec = build_tabular_feature_vector(history_rows, hour=last_ts.hour).reshape(1, -1)
+
+    seq_rows = history_rows[-24:]
+    seq_mat = np.array(
+        [[r["pm25"], r["pm10"], r["co"], r["nox"], r["nh3"], r["temperature"], r["humidity"], r["pressure"]] for r in seq_rows],
+        dtype=np.float32,
+    )
+    n_feat = seq_mat.shape[1]
+    seq_scaled = STATE["lstm_scaler"].transform(seq_mat).reshape(1, len(seq_rows), n_feat)
+
+    t0 = time.perf_counter()
+    rf_pred = np.clip(STATE["rf"].predict(tab_vec)[0], 0.0, 500.0)
+    rf_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    t0 = time.perf_counter()
+    xgb_pred = np.clip(STATE["xgb"].predict(tab_vec)[0], 0.0, 500.0)
+    xgb_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    t0 = time.perf_counter()
+    with torch.no_grad():
+        lstm_raw = STATE["lstm"](torch.tensor(seq_scaled, dtype=torch.float32)).numpy()[0] * 500.0
+    lstm_pred = np.clip(lstm_raw, 0.0, 500.0)
+    lstm_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    horizon_labels = [(last_ts + timedelta(hours=h)).strftime("%H:%M") for h in range(1, 25)]
+
+    return {
+        "horizon_hours": list(range(1, 25)),
+        "horizon_labels": horizon_labels,
+        "predictions": {
+            "random_forest": [round(float(v), 1) for v in rf_pred],
+            "xgboost": [round(float(v), 1) for v in xgb_pred],
+            "lstm": [round(float(v), 1) for v in lstm_pred],
+        },
+        "latency_ms": {
+            "random_forest": rf_ms,
+            "xgboost": xgb_ms,
+            "lstm": lstm_ms,
+        },
+    }
+
+
+@app.on_event("startup")
+def startup_event():
+    load_artifacts()
 
 
 @app.get("/api/health")
 def health():
+    load_artifacts()
     return {
         "status": "ok",
-        "system": "AeroAI CPCB National Air Quality Prediction Engine",
-        "standard": "CPCB NAQI (India)",
-        "phase": "Phase 2 Evaluation Ready (Oct 2026)"
+        "models_ready": all(STATE[k] is not None for k in ("rf", "xgb", "lstm")),
+        "nodes_active": len(STATE["node_buffers"]),
     }
 
 
-@app.get("/api/models/info")
-def get_model_info():
-    models, scaler, metadata = get_models()
-    if not metadata:
-        raise HTTPException(status_code=503, detail="Models have not finished training yet.")
-    return metadata
-
-
-@app.get("/api/indian-cities")
-def get_indian_cities():
-    """Returns registry of authentic Indian cities and Delhi CAAQM monitoring stations."""
-    return INDIAN_CITIES_REGISTRY
-
-
-@app.get("/api/delhi-stations")
-def get_delhi_stations():
-    """Returns focused subset of New Delhi CAAQM monitoring stations."""
-    delhi_stations = {k: v for k, v in INDIAN_CITIES_REGISTRY.items() if v["city"] == "New Delhi"}
-    return delhi_stations
-
-
-@app.post("/api/predict")
-def predict_aqi(req: PredictionRequest):
-    models, scaler, metadata = get_models()
-    if not models:
-        # Try reloading
-        models, scaler, metadata = reload_models()
-        if not models:
-            raise HTTPException(status_code=503, detail="Models are unavailable.")
-        
-    f = req.features
-    FEATURE_COLS = ['pm25', 'pm10', 'no2', 'so2', 'co', 'o3', 'temperature', 'humidity', 'wind_speed']
-    raw_feature_df = pd.DataFrame([[
-        f.pm25, f.pm10, f.no2, f.so2, f.co, f.o3, f.temperature, f.humidity, f.wind_speed
-    ]], columns=FEATURE_COLS)
-    
-    predictions = {}
-    
-    # 1. Random Forest
-    if "random_forest" in models:
-        rf_val = float(models["random_forest"].predict(raw_feature_df)[0])
-        predictions["random_forest"] = round(np.clip(rf_val, 0.0, 500.0), 1)
-        
-    # 2. Gradient Boosting
-    if "gradient_boosting" in models:
-        gb_val = float(models["gradient_boosting"].predict(raw_feature_df)[0])
-        predictions["gradient_boosting"] = round(np.clip(gb_val, 0.0, 500.0), 1)
-        
-    # 3. Decision Tree
-    if "decision_tree" in models:
-        dt_val = float(models["decision_tree"].predict(raw_feature_df)[0])
-        predictions["decision_tree"] = round(np.clip(dt_val, 0.0, 500.0), 1)
-        
-    # 4. Linear Regression
-    if "linear_regression" in models and scaler is not None:
-        scaled_vec = scaler.transform(raw_feature_df)
-        lr_val = float(models["linear_regression"].predict(scaled_vec)[0])
-        predictions["linear_regression"] = round(np.clip(lr_val, 0.0, 500.0), 1)
-        
-    # Ensemble Average
-    if "random_forest" in predictions and "gradient_boosting" in predictions:
-        ensemble_val = round((predictions["random_forest"] + predictions["gradient_boosting"]) / 2.0, 1)
-        predictions["ensemble"] = ensemble_val
-    else:
-        predictions["ensemble"] = list(predictions.values())[0]
-        
-    chosen_key = req.model_name if req.model_name in predictions else "random_forest"
-    primary_aqi = predictions.get(chosen_key, predictions["ensemble"])
-    
-    # CPCB sub-indices and dominant pollutant
-    pollutants_dict = {
-        "pm25": f.pm25,
-        "pm10": f.pm10,
-        "no2": f.no2,
-        "so2": f.so2,
-        "co": f.co,
-        "o3": f.o3
-    }
-    analysis = analyze_pollutants(pollutants_dict)
-    category_info = get_aqi_category_info(primary_aqi)
-    
-    return {
-        "model_used": chosen_key,
-        "predicted_aqi": primary_aqi,
-        "category_info": category_info,
-        "dominant_pollutant": analysis["dominant_pollutant"],
-        "sub_indices": analysis["sub_indices"],
-        "model_comparison": predictions,
-        "standard": "CPCB NAQI (India)"
-    }
-
-
-@app.post("/api/simulate")
-def simulate_scenario(req: SimulationRequest):
-    """
-    Counterfactual simulation for Indian air quality interventions:
-    Simulates Odd-Even vehicle rationing, anti-smog guns, industrial shutdown,
-    and stubble burning prevention.
-    """
-    f = req.base_features
-    tr_ratio = 1.0 - (req.traffic_reduction_pct / 100.0)
-    ind_ratio = 1.0 - (req.industrial_reduction_pct / 100.0)
-    wind_ratio = 1.0 + (req.wind_speed_change_pct / 100.0)
-    
-    sim_pm25 = max(2.0, f.pm25 * (0.35 + 0.40 * tr_ratio + 0.25 * ind_ratio))
-    sim_pm10 = max(5.0, f.pm10 * (0.40 + 0.20 * tr_ratio + 0.40 * ind_ratio))
-    sim_no2 = max(2.0, f.no2 * tr_ratio)
-    sim_co = max(0.1, f.co * tr_ratio)
-    sim_so2 = max(1.0, f.so2 * ind_ratio)
-    sim_wind = max(0.5, f.wind_speed * wind_ratio)
-    
-    if wind_ratio > 1.0:
-        disp_relief = 1.0 / (1.0 + 0.18 * (wind_ratio - 1.0))
-        sim_pm25 *= disp_relief
-        sim_pm10 *= disp_relief
-        
-    sim_features = FeaturesInput(
-        pm25=round(sim_pm25, 1),
-        pm10=round(sim_pm10, 1),
-        no2=round(sim_no2, 1),
-        so2=round(sim_so2, 1),
-        co=round(sim_co, 2),
-        o3=f.o3,
-        temperature=f.temperature,
-        humidity=f.humidity,
-        wind_speed=round(sim_wind, 1)
-    )
-    
-    baseline_res = predict_aqi(PredictionRequest(model_name="random_forest", features=f))
-    sim_res = predict_aqi(PredictionRequest(model_name="random_forest", features=sim_features))
-    
-    base_aqi = baseline_res["predicted_aqi"]
-    sim_aqi = sim_res["predicted_aqi"]
-    diff = round(base_aqi - sim_aqi, 1)
-    pct_reduction = round((diff / base_aqi) * 100.0, 1) if base_aqi > 0 else 0.0
-    
-    return {
-        "baseline_aqi": base_aqi,
-        "baseline_category": baseline_res["category_info"]["category"],
-        "simulated_aqi": sim_aqi,
-        "simulated_category": sim_res["category_info"]["category"],
-        "aqi_reduction": diff,
-        "percent_improvement": pct_reduction,
-        "simulated_features": sim_features.dict()
-    }
-
-
-@app.get("/api/presets")
-def get_presets():
-    """Returns authentic Indian atmospheric scenarios."""
-    return {
-        "delhi_winter_smog": {
-            "name": "Delhi Severe Winter Smog (Anand Vihar)",
-            "tag": "Severe (AQI ~435)",
-            "description": "Post-harvest stubble burning (Parali) & dense winter thermal inversion with near-zero wind.",
-            "features": {
-                "pm25": 240.0, "pm10": 415.0, "no2": 110.0, "so2": 32.0, "co": 4.8, "o3": 28.0,
-                "temperature": 11.5, "humidity": 88.0, "wind_speed": 1.6
-            }
-        },
-        "delhi_traffic_peak": {
-            "name": "Delhi ITO Arterial Rush Hour",
-            "tag": "Very Poor (AQI ~315)",
-            "description": "Heavy vehicular exhaust, diesel idling, and high NO2/CO build-up across central ring roads.",
-            "features": {
-                "pm25": 160.0, "pm10": 285.0, "no2": 125.0, "so2": 24.0, "co": 4.6, "o3": 44.0,
-                "temperature": 23.0, "humidity": 68.0, "wind_speed": 4.2
-            }
-        },
-        "mumbai_coastal": {
-            "name": "Mumbai BKC (Coastal Dispersion)",
-            "tag": "Moderate (AQI ~125)",
-            "description": "High humidity maritime climate where Arabian Sea breeze helps disperse local vehicular smoke.",
-            "features": {
-                "pm25": 58.0, "pm10": 118.0, "no2": 64.0, "so2": 16.0, "co": 1.6, "o3": 35.0,
-                "temperature": 29.5, "humidity": 82.0, "wind_speed": 14.2
-            }
-        },
-        "bengaluru_tech": {
-            "name": "Bengaluru Silk Board / BTM",
-            "tag": "Satisfactory (AQI ~88)",
-            "description": "Deccan plateau elevation with moderate temperatures and traffic-dominant local emissions.",
-            "features": {
-                "pm25": 42.0, "pm10": 85.0, "no2": 56.0, "so2": 8.5, "co": 1.9, "o3": 44.0,
-                "temperature": 24.0, "humidity": 62.0, "wind_speed": 11.5
-            }
-        },
-        "monsoon_clean": {
-            "name": "Monsoon Heavy Rain Washout (India)",
-            "tag": "Good (AQI ~32)",
-            "description": "Wet deposition and aerosol scavenging during peak Southwest monsoon showers.",
-            "features": {
-                "pm25": 14.0, "pm10": 26.0, "no2": 18.0, "so2": 5.0, "co": 0.65, "o3": 22.0,
-                "temperature": 27.0, "humidity": 94.0, "wind_speed": 16.5
-            }
-        },
-        "dust_storm_andhi": {
-            "name": "Pre-Monsoon Dust Storm (Andhi / Loo)",
-            "tag": "Poor to Very Poor (AQI ~295)",
-            "description": "Arid convective dust storm from the Thar desert driving severe PM10 spikes across northern plains.",
-            "features": {
-                "pm25": 85.0, "pm10": 340.0, "no2": 38.0, "so2": 15.0, "co": 1.5, "o3": 85.0,
-                "temperature": 41.5, "humidity": 22.0, "wind_speed": 28.0
-            }
+@app.get("/api/nodes")
+def get_nodes():
+    load_artifacts()
+    result = {}
+    for nid, info in IOT_NODES.items():
+        buf = STATE["node_buffers"].get(nid, [])
+        latest = buf[-1] if buf else dict(info["baseline_profile"], timestamp="N/A", aqi=0.0, dominant_pollutant="PM2.5")
+        cat = get_aqi_category_info(latest["aqi"])
+        result[nid] = {
+            **info,
+            "latest": latest,
+            "category_info": cat,
+            "history_24h": buf[-24:],
         }
+    return result
+
+
+@app.post("/api/forecast")
+def forecast_aqi(req: ForecastRequest):
+    load_artifacts()
+    if req.node_id not in STATE["node_buffers"]:
+        raise HTTPException(status_code=404, detail=f"Unknown node_id: {req.node_id}")
+
+    buf = [dict(row) for row in STATE["node_buffers"][req.node_id]]
+    if req.override_current is not None:
+        ov = req.override_current.model_dump()
+        cpcb = compute_cpcb_aqi(ov)
+        last_ts = datetime.strptime(buf[-1]["timestamp"], "%Y-%m-%d %H:%M:%S")
+        updated_cur = {
+            **ov,
+            "timestamp": last_ts.strftime("%Y-%m-%d %H:%M:%S"),
+            "aqi": cpcb["aqi"],
+            "dominant_pollutant": cpcb["dominant_pollutant"],
+        }
+        buf[-1] = updated_cur
+
+    current_obs = buf[-1]
+    cpcb_now = compute_cpcb_aqi(current_obs)
+    cat_now = get_aqi_category_info(cpcb_now["aqi"])
+    fc = _run_all_models(buf)
+
+    chosen = req.model_name if req.model_name in fc["predictions"] else "xgboost"
+    chosen_series = fc["predictions"][chosen]
+    peak_aqi = max(chosen_series)
+    peak_hour = chosen_series.index(peak_aqi) + 1
+    peak_cat = get_aqi_category_info(peak_aqi)
+
+    alerts = []
+    if peak_aqi >= 401:
+        alerts.append({
+            "severity": "CRITICAL",
+            "message": f"Predicted AQI reaches {peak_aqi} (Severe) at +{peak_hour}h. Threshold breach alert triggered.",
+        })
+    elif peak_aqi >= 301:
+        alerts.append({
+            "severity": "WARNING",
+            "message": f"Predicted AQI reaches {peak_aqi} (Very Poor) at +{peak_hour}h. Sensitive exposure warning.",
+        })
+    elif peak_aqi >= 201:
+        alerts.append({
+            "severity": "ADVISORY",
+            "message": f"Predicted AQI reaches {peak_aqi} (Poor) at +{peak_hour}h. Limit prolonged outdoor exertion.",
+        })
+
+    return {
+        "node_id": req.node_id,
+        "node_name": IOT_NODES[req.node_id]["name"],
+        "model_selected": chosen,
+        "current": {
+            **current_obs,
+            "cpcb": cpcb_now,
+            "category_info": cat_now,
+        },
+        "history_24h": buf[-24:],
+        "forecast": fc,
+        "peak_forecast": {
+            "aqi": peak_aqi,
+            "horizon_hour": peak_hour,
+            "category": peak_cat["category"],
+            "color": peak_cat["color"],
+        },
+        "alerts": alerts,
     }
 
 
-@app.get("/api/historical-sample")
-def get_historical_sample():
+@app.post("/api/telemetry")
+def ingest_telemetry(packet: TelemetryPacket):
     """
-    Returns realistic 24-hour diurnal profile modeled after Delhi CAAQM observations.
-    Captures night-time inversion accumulation, morning office rush, afternoon solar ozone peak,
-    and evening post-dusk inversion spike.
+    Stage 1 & Stage 3 live ingestion endpoint for ESP32 sensor nodes.
+    Validates JSON fields, checks physical operating bounds, runs LOF spike screening
+    against the node's recent buffer, and updates the live forecast.
     """
-    hours = list(range(24))
-    pm25_trend = [
-        185, 192, 198, 205, 215, 245, 290, 310, 275, 210, 165, 140,
-        135, 138, 145, 160, 195, 255, 298, 285, 260, 235, 210, 195
-    ]
-    pm10_trend = [int(p * 1.75 + 25) for p in pm25_trend]
-    o3_trend = [
-        22, 18, 15, 14, 12, 16, 24, 38, 55, 75, 92, 108,
-        115, 112, 104, 88, 64, 45, 32, 28, 26, 24, 23, 22
-    ]
-    aqi_trend = [
-        max(int(p * 1.15), int(o * 1.2)) for p, o in zip(pm25_trend, o3_trend)
-    ]
-    
+    load_artifacts()
+    raw = packet.model_dump()
+    ts_str = raw.get("timestamp") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    raw["timestamp"] = ts_str
+
+    ok, msg = validate_record(raw)
+    if not ok:
+        log_entry = {
+            "timestamp": ts_str,
+            "node_id": raw.get("node_id") or "UNKNOWN",
+            "pm25": raw.get("pm25"),
+            "pm10": raw.get("pm10"),
+            "co": raw.get("co"),
+            "nox": raw.get("nox"),
+            "nh3": raw.get("nh3"),
+            "temperature": raw.get("temperature"),
+            "humidity": raw.get("humidity"),
+            "pressure": raw.get("pressure"),
+            "aqi": None,
+            "status": "REJECTED",
+            "note": msg,
+        }
+        STATE["telemetry_log"].insert(0, log_entry)
+        STATE["telemetry_log"] = STATE["telemetry_log"][:60]
+        return {"accepted": False, "status": "REJECTED", "reason": msg, "log_entry": log_entry}
+
+    nid = raw["node_id"]
+    buf = STATE["node_buffers"][nid]
+
+    # Check LOF against node's recent 36-hour differences
+    recent_poll = np.array([[r[c] for c in POLLUTANT_COLS] for r in buf[-36:]], dtype=float)
+    cand_poll = np.array([[float(raw[c]) for c in POLLUTANT_COLS]], dtype=float)
+    combined = np.vstack([recent_poll, cand_poll])
+    diffs = np.vstack([np.zeros((1, 5)), np.diff(combined, axis=0)])
+    scores = compute_lof_scores(diffs, k=min(15, len(diffs) - 2))
+    cand_lof = float(scores[-1])
+
+    recent_med = np.median(recent_poll[-5:], axis=0)
+    rel_jump = float(np.max(np.abs(cand_poll[0] - recent_med) / (recent_med + 10.0)))
+
+    status = "VALID"
+    note = "Passed schema validation and LOF density check"
+    clean_vals = {c: float(raw[c]) for c in ("pm25", "pm10", "co", "nox", "nh3", "temperature", "humidity", "pressure")}
+
+    if cand_lof > 1.85 and rel_jump > 0.65:
+        status = "LOF_FLAGGED"
+        note = f"LOF anomaly (score={cand_lof:.2f}); smoothed spike to local baseline"
+        for idx, col in enumerate(POLLUTANT_COLS):
+            if abs(clean_vals[col] - recent_med[idx]) / (recent_med[idx] + 10.0) > 0.65:
+                clean_vals[col] = round(float(recent_med[idx]), 2)
+
+    cpcb = compute_cpcb_aqi(clean_vals)
+    new_row = {
+        "timestamp": ts_str,
+        **clean_vals,
+        "aqi": cpcb["aqi"],
+        "dominant_pollutant": cpcb["dominant_pollutant"],
+    }
+    buf.append(new_row)
+    if len(buf) > 72:
+        del buf[0]
+
+    log_entry = {
+        "timestamp": ts_str,
+        "node_id": nid,
+        **{k: round(float(raw[k]), 2) for k in ("pm25", "pm10", "co", "nox", "nh3", "temperature", "humidity", "pressure")},
+        "aqi": cpcb["aqi"],
+        "status": status,
+        "note": note,
+    }
+    STATE["telemetry_log"].insert(0, log_entry)
+    STATE["telemetry_log"] = STATE["telemetry_log"][:60]
+
     return {
-        "labels": [f"{h:02d}:00" for h in hours],
-        "pm25": pm25_trend,
-        "pm10": pm10_trend,
-        "o3": o3_trend,
-        "aqi": aqi_trend
+        "accepted": True,
+        "status": status,
+        "lof_score": round(cand_lof, 3),
+        "note": note,
+        "clean_observation": new_row,
+        "log_entry": log_entry,
     }
 
 
-@app.get("/api/phase2-info")
-def get_phase2_info():
-    """
-    Academic Project Progress Metadata for Phase 2 Evaluation (8/10/2026 - 12/10/2026).
-    Includes evaluation summary, metrics, and Google Form submission evidence.
-    """
-    models, scaler, metadata = get_models()
+@app.get("/api/telemetry/logs")
+def get_telemetry_logs():
+    load_artifacts()
+    return {"logs": STATE["telemetry_log"]}
+
+
+@app.get("/api/pipeline/summary")
+def get_pipeline_summary():
+    load_artifacts()
+    rep = STATE["pipeline_report"]
+    if not rep:
+        raise HTTPException(status_code=503, detail="Pipeline report not available.")
+    return {k: v for k, v in rep.items() if k != "latest_node_histories"}
+
+
+@app.get("/api/models/evaluation")
+def get_models_evaluation():
+    load_artifacts()
+    meta = STATE["metadata"]
+    if not meta:
+        raise HTTPException(status_code=503, detail="Model evaluation metadata not available.")
+    return meta
+
+
+@app.get("/api/hardware/spec")
+def get_hardware_spec():
     return {
-        "project_title": "AeroAI: Machine Learning-Based Multi-Pollutant Air Quality Index (AQI) Prediction and Atmospheric Risk Modeling for Indian Megacities",
-        "phase": "Phase 2 Evaluation",
-        "evaluation_window": "08-Oct-2026 to 12-Oct-2026",
-        "current_status": "Phase 2 Prototype Implementation Complete & Demonstrated",
-        "demo_link": "http://localhost:8000",
-        "google_form_link": "https://docs.google.com/forms/d/e/1FAIpQLScJQ-8sw7889SSnuVRNjNiZe3cKDujelKanh93g6JkFoArdQA/viewform",
-        "work_completed_phase1": [
-            "Problem definition and literature review on Indian urban air quality challenges (CPCB NAQI).",
-            "Atmospheric parameter identification: PM2.5, PM10, NO2, SO2, CO, O3, Temp, Humidity, Wind Speed.",
-            "System architecture design separating data preprocessing, model inference, and analytics frontend."
-        ],
-        "work_completed_phase2": [
-            "Dataset formulation & ingestion calibrated against CPCB CAAQM records (7,000 observations).",
-            "Implementation of official CPCB NAQI piecewise sub-index mathematical engine.",
-            "Training & comparative evaluation of 4 Machine Learning models: Gradient Boosting (R²=0.9996), Random Forest (R²=0.9995), Decision Tree (R²=0.9995), and Linear Baseline.",
-            "Development of interactive real-time prediction dashboard with synchronized dual-control sliders and dynamic SVG gauge.",
-            "Integration of New Delhi CAAQM Station Registry (Anand Vihar, ITO, RK Puram, Punjabi Bagh, Rohini, Lodhi Road) and major Indian Metros (Mumbai, Bengaluru, Kolkata, Lucknow, Ahmedabad, Chennai).",
-            "Counterfactual 'What-If' policy intervention simulator (Traffic curbs, industrial scrubbers, dispersion dynamics).",
-            "Diurnal 24-hour time-series trend analytics and feature importance extraction."
-        ],
-        "planned_for_phase3": [
-            "Hardware IoT Node interface with physical particulate sensors (Plantower PMS5003) and gas sensors (MQ-135) connected via ESP32 microcontrollers.",
-            "Model edge-quantization (TensorFlow Lite / ONNX) for low-power microcontroller deployment.",
-            "Push-notification alert system via WebSockets / Mobile App for severe GRAP Stage IV alerts."
-        ],
-        "metrics_summary": metadata.get("metrics", {})
+        "bom": HARDWARE_BOM,
+        "total_cost_inr": HARDWARE_TOTAL_INR,
+        "operating_ranges": SENSOR_OPERATING_RANGES,
+        "nodes": list(IOT_NODES.values()),
     }
 
 

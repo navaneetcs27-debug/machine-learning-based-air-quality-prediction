@@ -1,16 +1,9 @@
 @echo off
-title AeroAI - ML Air Quality Prediction Engine (B.Tech Capstone Project)
-echo ============================================================
-echo   AeroAI: CPCB Air Quality Index Prediction System
-echo   Academic Capstone Project - Phase 2 Demonstration
-echo ============================================================
-echo.
-echo [1/2] Launching Local Server at http://localhost:8000 ...
+title Hyperlocal Air Quality Prediction System
 cd /d "%~dp0"
-
-REM Open browser automatically after 2 seconds
-start "" cmd /c "timeout /t 2 /nobreak >nul & start http://localhost:8000"
-
-REM Start Python FastAPI Server
-.\.venv\Scripts\python.exe run_server.py
+echo Starting Hyperlocal Air Quality Server at http://localhost:8000 ...
+start "" cmd /c "timeout /t 3 /nobreak >nul & start http://localhost:8000"
+set "PY_EXE=%APPDATA%\uv\python\cpython-3.11-windows-x86_64-none\python.exe"
+if not exist "%PY_EXE%" set "PY_EXE=.\.venv\Scripts\python.exe"
+"%PY_EXE%" run_server.py
 pause

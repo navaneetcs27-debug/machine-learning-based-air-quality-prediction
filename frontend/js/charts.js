@@ -1,257 +1,244 @@
-/**
- * Academic Chart.js Visualizations Module
- * Standard data science plotting style for college project demonstration:
- * 1. Model Performance Benchmark (R2 & MAE)
- * 2. Feature Importance Analysis
- * 3. 24-Hour Diurnal Pollution & AQI Trends
- */
+/* Chart.js Rendering Helpers */
 
-let benchmarkChartInstance = null;
-let importanceChartInstance = null;
-let diurnalChartInstance = null;
+const CHARTS = {};
 
 if (window.Chart) {
-  Chart.defaults.color = '#475569';
-  Chart.defaults.font.family = "'Inter', -apple-system, sans-serif";
-  Chart.defaults.plugins.tooltip.backgroundColor = '#1e293b';
-  Chart.defaults.plugins.tooltip.titleColor = '#ffffff';
-  Chart.defaults.plugins.tooltip.bodyColor = '#f1f5f9';
-  Chart.defaults.plugins.tooltip.borderColor = '#cbd5e1';
-  Chart.defaults.plugins.tooltip.borderWidth = 1;
-  Chart.defaults.plugins.tooltip.padding = 8;
-  Chart.defaults.plugins.tooltip.cornerRadius = 4;
+  Chart.defaults.font.family = "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+  Chart.defaults.color = "#475569";
+  Chart.defaults.plugins.legend.labels.boxWidth = 12;
+  Chart.defaults.plugins.legend.labels.font = { size: 11.5 };
 }
 
-/**
- * Initializes or updates the Model Performance Benchmark Chart
- */
-function renderBenchmarkChart(metricsData) {
-  const ctx = document.getElementById('benchmarkChart');
-  if (!ctx || !window.Chart) return;
+function _mountChart(id, config) {
+  const el = document.getElementById(id);
+  if (!el || !window.Chart) return;
+  if (CHARTS[id]) {
+    CHARTS[id].destroy();
+  }
+  CHARTS[id] = new Chart(el, config);
+}
 
-  const modelLabels = [];
-  const r2Scores = [];
-  const maeScores = [];
-  const rmseScores = [];
+function renderForecastChart(history24h, forecastData, selectedModel, overlayAll) {
+  const histLabels = history24h.map(r => r.timestamp.slice(11, 16));
+  const fcLabels = forecastData.horizon_labels.map(t => "+" + t);
+  const labels = [...histLabels, ...fcLabels];
 
-  const displayOrder = ['random_forest', 'gradient_boosting', 'decision_tree', 'linear_regression'];
-  
-  displayOrder.forEach(key => {
-    const item = metricsData[key];
-    if (item) {
-      modelLabels.push(item.name.replace(' Regressor', ''));
-      r2Scores.push(item.r2);
-      maeScores.push(item.mae);
-      rmseScores.push(item.rmse);
+  const nHist = history24h.length;
+  const padNulls = Array(nHist - 1).fill(null);
+  const lastObs = history24h[nHist - 1].aqi;
+
+  const observedSeries = [...history24h.map(r => r.aqi), ...Array(24).fill(null)];
+  const makeFcSeries = (arr) => [...padNulls, lastObs, ...arr];
+
+  const datasets = [
+    {
+      label: "Observed AQI (Past 24h)",
+      data: observedSeries,
+      borderColor: "#18263a",
+      backgroundColor: "rgba(24, 38, 58, 0.08)",
+      borderWidth: 2.2,
+      pointRadius: 2,
+      tension: 0.25,
+      fill: true,
     }
+  ];
+
+  const modelMeta = {
+    xgboost: { label: "XGBoost Forecast", color: "#1d4ed8", dash: [] },
+    random_forest: { label: "Random Forest Forecast", color: "#0f766e", dash: [5, 3] },
+    lstm: { label: "LSTM Forecast", color: "#b45309", dash: [2, 2] },
+  };
+
+  const keys = overlayAll ? ["xgboost", "random_forest", "lstm"] : [selectedModel];
+  keys.forEach(k => {
+    const m = modelMeta[k];
+    if (!m) return;
+    datasets.push({
+      label: m.label,
+      data: makeFcSeries(forecastData.predictions[k]),
+      borderColor: m.color,
+      borderWidth: k === selectedModel ? 2.4 : 1.7,
+      borderDash: k === selectedModel ? [] : m.dash,
+      pointRadius: k === selectedModel ? 2.5 : 1.5,
+      tension: 0.25,
+      fill: false,
+    });
   });
 
-  if (benchmarkChartInstance) {
-    benchmarkChartInstance.destroy();
-  }
-
-  benchmarkChartInstance = new Chart(ctx, {
-    type: 'bar',
-    data: {
-      labels: modelLabels,
-      datasets: [
-        {
-          label: 'Test R² Score',
-          data: r2Scores,
-          backgroundColor: '#1e40af',
-          borderColor: '#172554',
-          borderWidth: 1,
-          borderRadius: 3,
-          yAxisID: 'yR2'
-        },
-        {
-          label: 'Mean Absolute Error (MAE)',
-          data: maeScores,
-          backgroundColor: '#e11d48',
-          borderColor: '#9f1239',
-          borderWidth: 1,
-          borderRadius: 3,
-          yAxisID: 'yError'
-        }
-      ]
-    },
+  _mountChart("forecastChart", {
+    type: "line",
+    data: { labels, datasets },
     options: {
       responsive: true,
       maintainAspectRatio: false,
-      plugins: {
-        legend: {
-          position: 'top',
-          labels: { boxWidth: 12, padding: 12, font: { size: 11, weight: '600' } }
-        }
-      },
+      interaction: { mode: "index", intersect: false },
       scales: {
-        x: {
-          grid: { color: '#f1f5f9' },
-          ticks: { font: { size: 11 } }
-        },
-        yR2: {
-          type: 'linear',
-          position: 'left',
-          min: 0.90,
-          max: 1.0,
-          title: { display: true, text: 'R² Score (Higher is better)', color: '#1e40af', font: { size: 11, weight: '700' } },
-          grid: { color: '#e2e8f0' },
-          ticks: { font: { size: 10 } }
-        },
-        yError: {
-          type: 'linear',
-          position: 'right',
+        x: { grid: { color: "#eef2f6" }, ticks: { maxTicksLimit: 14, font: { size: 11 } } },
+        y: {
           min: 0,
-          max: 30,
-          title: { display: true, text: 'MAE in AQI Points (Lower is better)', color: '#e11d48', font: { size: 11, weight: '700' } },
-          grid: { drawOnChartArea: false },
-          ticks: { font: { size: 10 } }
+          suggestedMax: 350,
+          grid: { color: "#eef2f6" },
+          title: { display: true, text: "CPCB AQI", font: { size: 11, weight: "600" } }
         }
       }
     }
   });
 }
 
-/**
- * Initializes or updates Feature Importance Horizontal Bar Chart
- */
-function renderFeatureImportanceChart(importanceData) {
-  const ctx = document.getElementById('featureImportanceChart');
-  if (!ctx || !window.Chart) return;
+function renderPipelineCleaningChart(trace) {
+  if (!trace || !trace.timestamps) return;
+  const spikePoints = trace.pm25_raw.map((v, idx) => (trace.lof_flagged[idx] === 1 ? v : null));
 
-  const featureLabels = {
-    'pm10': 'PM10 (Coarse Dust & Stubble Ash)',
-    'pm25': 'PM2.5 (Fine Respirable Particulates)',
-    'o3': 'O3 (Photochemical Ozone)',
-    'co': 'CO (Carbon Monoxide)',
-    'no2': 'NO2 (Vehicular Nitrogen Oxide)',
-    'so2': 'SO2 (Industrial Sulfur)',
-    'wind_speed': 'Wind Speed (Dispersion)',
-    'temperature': 'Temperature (°C)',
-    'humidity': 'Relative Humidity (%)'
-  };
-
-  const labels = importanceData.map(d => featureLabels[d.feature] || d.feature.toUpperCase());
-  const values = importanceData.map(d => d.importance);
-
-  if (importanceChartInstance) {
-    importanceChartInstance.destroy();
-  }
-
-  importanceChartInstance = new Chart(ctx, {
-    type: 'bar',
+  _mountChart("pipelineCleaningChart", {
+    type: "line",
     data: {
-      labels: labels,
+      labels: trace.timestamps,
+      datasets: [
+        {
+          label: "Raw Sensor PM2.5 (ug/m3)",
+          data: trace.pm25_raw,
+          borderColor: "#94a3b8",
+          borderWidth: 1.5,
+          borderDash: [4, 3],
+          pointRadius: 1.5,
+          spanGaps: false,
+          tension: 0.15,
+        },
+        {
+          label: "Cleaned PM2.5 (Imputed + LOF Filtered)",
+          data: trace.pm25_clean,
+          borderColor: "#1d4ed8",
+          borderWidth: 2.2,
+          pointRadius: 1.5,
+          tension: 0.2,
+        },
+        {
+          label: "LOF Flagged Spike",
+          data: spikePoints,
+          borderColor: "#dc2626",
+          backgroundColor: "#dc2626",
+          pointRadius: 5,
+          showLine: false,
+        }
+      ]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: "index", intersect: false },
+      scales: {
+        x: { grid: { color: "#f1f5f9" }, ticks: { maxTicksLimit: 12, font: { size: 11 } } },
+        y: {
+          beginAtZero: true,
+          grid: { color: "#f1f5f9" },
+          title: { display: true, text: "PM2.5 (ug/m3)", font: { size: 11, weight: "600" } }
+        }
+      }
+    }
+  });
+}
+
+function renderHorizonErrorChart(horizonMetrics) {
+  const horizons = ["1h", "3h", "6h", "12h", "24h"];
+  const getSeries = (modelKey) => horizons.map(h => horizonMetrics[h][modelKey].rmse);
+
+  _mountChart("horizonErrorChart", {
+    type: "line",
+    data: {
+      labels: horizons,
+      datasets: [
+        { label: "XGBoost RMSE", data: getSeries("xgboost"), borderColor: "#1d4ed8", borderWidth: 2.2, tension: 0.2 },
+        { label: "Random Forest RMSE", data: getSeries("random_forest"), borderColor: "#0f766e", borderWidth: 2.2, tension: 0.2 },
+        { label: "LSTM RMSE", data: getSeries("lstm"), borderColor: "#b45309", borderWidth: 2.2, tension: 0.2 },
+      ]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      scales: {
+        x: { grid: { color: "#f1f5f9" } },
+        y: {
+          beginAtZero: true,
+          grid: { color: "#f1f5f9" },
+          title: { display: true, text: "Test RMSE (AQI)", font: { size: 11, weight: "600" } }
+        }
+      }
+    }
+  });
+}
+
+function renderFeatureImportanceChart(items) {
+  const labels = items.map(d => d.feature);
+  const values = items.map(d => d.importance);
+
+  _mountChart("featureImpChart", {
+    type: "bar",
+    data: {
+      labels,
       datasets: [{
-        label: 'Feature Weight (%)',
+        label: "Importance (%)",
         data: values,
-        backgroundColor: '#0284c7',
-        borderColor: '#0369a1',
-        borderWidth: 1,
-        borderRadius: 3
+        backgroundColor: "#2563eb",
+        borderRadius: 3,
       }]
     },
     options: {
-      indexAxis: 'y',
+      indexAxis: "y",
       responsive: true,
       maintainAspectRatio: false,
-      plugins: {
-        legend: { display: false }
-      },
+      plugins: { legend: { display: false } },
       scales: {
-        x: {
-          min: 0,
-          max: 100,
-          title: { display: true, text: 'Relative Importance Weight (%)', font: { size: 11, weight: '700' } },
-          grid: { color: '#e2e8f0' },
-          ticks: { font: { size: 10 } }
-        },
-        y: {
-          grid: { display: false },
-          ticks: { font: { size: 10 } }
-        }
+        x: { beginAtZero: true, grid: { color: "#f1f5f9" }, title: { display: true, text: "Contribution (%)", font: { size: 11 } } },
+        y: { grid: { display: false }, ticks: { font: { family: "'Consolas', monospace", size: 11 } } }
       }
     }
   });
 }
 
-/**
- * Initializes or updates 24-Hour Diurnal Cycle Chart
- */
-function renderDiurnalChart(historicalData) {
-  const ctx = document.getElementById('diurnalChart');
-  if (!ctx || !window.Chart) return;
-
-  if (diurnalChartInstance) {
-    diurnalChartInstance.destroy();
-  }
-
-  diurnalChartInstance = new Chart(ctx, {
-    type: 'line',
+function renderActualPredChart(trace, horizonKey) {
+  const suffix = horizonKey === "6h" ? "_6h" : "_1h";
+  _mountChart("actualPredChart", {
+    type: "line",
     data: {
-      labels: historicalData.labels,
+      labels: trace.timestamps,
       datasets: [
-        {
-          label: 'Overall NAQI',
-          data: historicalData.aqi,
-          borderColor: '#ea580c',
-          backgroundColor: 'rgba(234, 88, 12, 0.08)',
-          fill: true,
-          tension: 0.3,
-          borderWidth: 2,
-          pointRadius: 2.5
-        },
-        {
-          label: 'PM2.5 (µg/m³)',
-          data: historicalData.pm25,
-          borderColor: '#dc2626',
-          tension: 0.3,
-          borderWidth: 1.5,
-          borderDash: [4, 4],
-          pointRadius: 1.5
-        },
-        {
-          label: 'PM10 (µg/m³)',
-          data: historicalData.pm10,
-          borderColor: '#7c3aed',
-          tension: 0.3,
-          borderWidth: 1.5,
-          pointRadius: 1.5
-        },
-        {
-          label: 'Ozone O3 (µg/m³)',
-          data: historicalData.o3,
-          borderColor: '#0284c7',
-          tension: 0.3,
-          borderWidth: 1.5,
-          pointRadius: 1.5
-        }
+        { label: "Actual AQI", data: trace["actual" + suffix], borderColor: "#18263a", borderWidth: 2.2, pointRadius: 1.5, tension: 0.2 },
+        { label: "XGBoost", data: trace["xgb" + suffix], borderColor: "#1d4ed8", borderWidth: 1.8, pointRadius: 0, tension: 0.2 },
+        { label: "Random Forest", data: trace["rf" + suffix], borderColor: "#0f766e", borderWidth: 1.6, borderDash: [4, 3], pointRadius: 0, tension: 0.2 },
+        { label: "LSTM", data: trace["lstm" + suffix], borderColor: "#b45309", borderWidth: 1.6, borderDash: [2, 2], pointRadius: 0, tension: 0.2 },
       ]
     },
     options: {
       responsive: true,
       maintainAspectRatio: false,
-      interaction: {
-        mode: 'index',
-        intersect: false
-      },
-      plugins: {
-        legend: {
-          position: 'top',
-          labels: { boxWidth: 12, padding: 12, font: { size: 11, weight: '600' } }
-        }
-      },
+      interaction: { mode: "index", intersect: false },
       scales: {
-        x: {
-          grid: { color: '#f1f5f9' },
-          ticks: { font: { size: 10 } }
-        },
-        y: {
-          min: 0,
-          title: { display: true, text: 'Concentration (µg/m³) / NAQI Points', font: { size: 11, weight: '700' } },
-          grid: { color: '#e2e8f0' },
-          ticks: { font: { size: 10 } }
-        }
+        x: { grid: { color: "#f1f5f9" }, ticks: { maxTicksLimit: 10, font: { size: 10.5 } } },
+        y: { beginAtZero: true, grid: { color: "#f1f5f9" }, title: { display: true, text: "AQI", font: { size: 11 } } }
+      }
+    }
+  });
+}
+
+function renderResidualChart(residualStats) {
+  _mountChart("residualChart", {
+    type: "bar",
+    data: {
+      labels: residualStats.histogram_labels,
+      datasets: [{
+        label: "Test Observations",
+        data: residualStats.histogram_counts,
+        backgroundColor: "#334155",
+        borderRadius: 2,
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: { legend: { display: false } },
+      scales: {
+        x: { grid: { display: false }, ticks: { maxRotation: 35, font: { size: 10 } } },
+        y: { beginAtZero: true, grid: { color: "#f1f5f9" }, title: { display: true, text: "Frequency", font: { size: 11 } } }
       }
     }
   });
